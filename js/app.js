@@ -1,0 +1,174 @@
+/**
+ * Punto di ingresso. Crea lo store, collega i moduli dell'interfaccia e avvia il primo rendering.
+ *
+ *   core/   calcolo puro (importi, date, cicli, budget, voce): nessun DOM, testato in Node
+ *   data/   schema versionato, migrazioni, validazione, archivio (IndexedDB con copia in localStorage)
+ *   ui/     rendering e gestori di eventi, una schermata per modulo
+ */
+import { $, $$, prefersReducedMotion, shortDate } from "./ui/dom.js";
+import { computeFinancials } from "./core/budget.js";
+import { formatValuta } from "./core/money.js";
+import { ctx } from "./ui/context.js";
+import { Store } from "./data/store.js";
+import { openStorage } from "./data/persist.js";
+import { toLocalDateString } from "./core/dates.js";
+import { showToast, initToast } from "./ui/toast.js";
+import { initSheets } from "./ui/sheets.js";
+import { applyTheme, applyMask, initTheme } from "./ui/theme.js";
+import { renderHome, initHome } from "./ui/home.js";
+import { renderMovimentiView, initMovimenti } from "./ui/movimenti.js";
+import { renderFisseView, initFisse } from "./ui/fisse.js";
+import { renderImpostazioniView, renderProfilePhoto, applyQuickModeUI, initMenu } from "./ui/menu.js";
+import { openTxModal, openRecurringModal, openGoalModal, initForms } from "./ui/forms.js";
+import { createPool } from "./ui/pool.js";
+import { initSummary, maybeShowSummary } from "./ui/summary.js";
+import { initLimits } from "./ui/limits.js";
+import { initReminder } from "./ui/reminder.js";
+import { initBadge, updateBadge } from "./ui/badge.js";
+import { initTour } from "./ui/tour.js";
+import { initBackup } from "./ui/backup.js";
+import { initTextSize } from "./ui/textsize.js";
+
+const storageFull = () => showToast("Spazio di archiviazione pieno: esporta un backup");
+const storage = await openStorage({ onWriteError: () => showToast("Salvataggio non riuscito: esporta un backup") });
+ctx.store = new Store({ storage, onSaveError: storageFull });
+try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { /* non supportato */ }
+
+function updateHeaderDate() {
+  const now = new Date();
+  const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+  const el = $("#header-date");
+  el.textContent = cap(now.toLocaleDateString("it-IT", { weekday: "long", day: "numeric", month: "long" }));
+  /* con tre pulsanti in alto i giorni lunghi non ci stanno: giorno della settimana abbreviato */
+  if (el.scrollWidth > el.clientWidth) el.textContent = cap(now.toLocaleDateString("it-IT", { weekday: "short", day: "numeric", month: "long" }));
+  const fin = computeFinancials(ctx.store.data, now);
+  const cyc = $("#header-cycle");
+  const range = `${shortDate(fin.cycle.start)} – ${shortDate(fin.cycle.end)}`;
+  cyc.textContent = `Giorno ${fin.daysPassed} di ${fin.totalDays} · ${range}`;
+  if (cyc.scrollWidth > cyc.clientWidth) cyc.textContent = `Giorno ${fin.daysPassed}/${fin.totalDays} · ${range}`;
+}
+
+/** Ridisegna tutte le schermate; un errore in una non blocca le altre. */
+function renderAll() {
+  updateHeaderDate();
+  const views = [["home", renderHome], ["movimenti", renderMovimentiView], ["fisse", renderFisseView], ["impostazioni", renderImpostazioniView], ["profilo", renderProfilePhoto]];
+  for (const [name, render] of views) {
+    try { render(); } catch (e) { console.error(`render ${name}`, e); }
+  }
+  updateBadge();
+}
+
+/* ---------- navigazione ---------- */
+/* tre schede nella tab bar; il Menu si apre dall'avatar in alto */
+const TABS = ["oggi", "movimenti", "fisse", "impostazioni"];
+const DOCK_TABS = ["oggi", "movimenti", "fisse"];
+const TAB_RENDER = { oggi: renderHome, movimenti: renderMovimentiView, fisse: renderFisseView, impostazioni: renderImpostazioniView };
+
+function switchTab(target, opts = {}) {
+  if (!TABS.includes(target)) return;
+  const changed = target !== ctx.state.activeTab;
+  ctx.state.activeTab = target;
+  $$(".dock-slot").forEach((b) => {
+    if (b.dataset.tab === target) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  });
+  const dockIdx = DOCK_TABS.indexOf(target);
+  $("#dock").toggleAttribute("data-none", dockIdx < 0);
+  if (dockIdx >= 0) $("#dock").style.setProperty("--i", dockIdx);
+  TABS.forEach((t) => {
+    const v = $(`#view-${t}`);
+    v.classList.toggle("hidden", t !== target);
+    v.classList.remove("is-entering");
+  });
+  const view = $(`#view-${target}`);
+  if (changed) { void view.offsetWidth; view.classList.add("is-entering"); }
+  if (TAB_RENDER[target]) TAB_RENDER[target]();
+  if (changed && !opts.keepScroll) window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? "auto" : "smooth" });
+}
+
+Object.assign(ctx.actions, { renderAll, switchTab, showToast, openTxModal, openRecurringModal, openGoalModal });
+
+/* ---------- collegamento dei moduli ---------- */
+initTextSize(() => renderAll());
+ctx.pool = createPool($("#pool"));
+initToast();
+initSheets([$("#modal-add"), $("#modal-recurring"), $("#modal-goal"), $("#modal-summary"), $("#modal-limit"), $("#modal-saving")]);
+initSummary();
+initLimits();
+initReminder();
+initBadge();
+initTheme();
+initHome();
+initMovimenti();
+initFisse();
+initMenu();
+initForms();
+initTour();
+initBackup();
+$$(".dock-slot").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+
+/* niente zoom: doppio tocco e pizzico (Safari ignora user-scalable, quindi blocco i gesti) */
+document.addEventListener("dblclick", (e) => e.preventDefault(), { passive: false });
+["gesturestart", "gesturechange"].forEach((t) => document.addEventListener(t, (e) => e.preventDefault(), { passive: false }));
+
+/* righe con role="button" utilizzabili da tastiera */
+document.addEventListener("keydown", (e) => {
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches && e.target.matches('[role="button"][tabindex="0"]')) {
+    e.preventDefault();
+    e.target.click();
+  }
+});
+
+/* al ritorno in app in un giorno nuovo: chiusura dei cicli conclusi e ridisegno */
+let lastDay = toLocalDateString(new Date());
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  const today = toLocalDateString(new Date());
+  if (today === lastDay) return;
+  lastDay = today;
+  ctx.store.closeElapsedCycles();
+  announcePosted(ctx.store.postDueRecurring());
+  renderAll();
+  maybeShowSummary();
+});
+
+/** Avviso delle spese fisse appena registrate in automatico. */
+function announcePosted(posted) {
+  if (!posted.length) return;
+  const total = posted.reduce((a, t) => a + t.amountCents, 0);
+  showToast(posted.length === 1 ? `${posted[0].note} registrata in automatico · ${formatValuta(total)}` : `${posted.length} spese fisse registrate in automatico · ${formatValuta(total)}`);
+}
+
+/* ---------- avvio ---------- */
+/* l'apertura si chiude da sola in CSS: qui la si toglie dal DOM quando ha finito */
+const splash = document.getElementById("splash");
+if (splash) {
+  splash.addEventListener("animationend", (e) => { if (e.target === splash) splash.remove(); });
+  setTimeout(() => splash.remove(), 2500);
+}
+ctx.store.closeElapsedCycles();
+const postedAtStart = ctx.store.postDueRecurring();
+applyTheme();
+applyMask();
+applyQuickModeUI();
+renderAll();
+announcePosted(postedAtStart);
+maybeShowSummary();
+$("#dock").style.setProperty("--i", 0);
+const onScroll = () => document.body.classList.toggle("scrolled", window.scrollY > 6);
+window.addEventListener("scroll", onScroll, { passive: true });
+
+if ("serviceWorker" in navigator) {
+  /* quando una versione nuova prende il controllo, si ricarica una volta: mai file di due versioni insieme */
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController || reloaded) return;
+    reloaded = true;
+    ctx.store.flush().then(() => location.reload());
+  });
+  const register = () => navigator.serviceWorker.register("./sw.js").catch((err) => console.error("SW register error", err));
+  /* l'archivio si apre in modo asincrono: a quel punto la pagina può aver già finito di caricare */
+  if (document.readyState === "complete") register();
+  else window.addEventListener("load", register);
+}

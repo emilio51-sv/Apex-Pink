@@ -1,0 +1,247 @@
+/**
+ * Scheda "Oggi": quota del giorno con la clessidra (quota rimasta contro giornata rimasta),
+ * saldo del ciclo, indicatori, spesa giornaliera, risparmi, piani, categorie, composizione, ultimi movimenti.
+ */
+import { $, escapeHtml, prefersReducedMotion } from "./dom.js";
+import { ctx } from "./context.js";
+import { ICONS, STATE_ICONS, STATE_BADGES, STATE_LABELS, catColor } from "./icons.js";
+import { formatValuta, splitAmount } from "../core/money.js";
+import { renderHelpHint } from "./tour.js";
+import { cumulativeSavings } from "../core/summary.js";
+import { renderBackupCard } from "./backup.js";
+import {
+  computeFinancials, computeForecast, computeTodayQuota, dayLeft, categoryBreakdown, getRecentTransactions, limitStatus
+} from "../core/budget.js";
+import { createTxElement } from "./items.js";
+import { drawBalance } from "./charts.js";
+import { upcomingDues, isAutoPosted } from "../core/recurring.js";
+import { toLocalDateString } from "../core/dates.js";
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+/* ---------- cifra grande con conteggio animato ---------- */
+let shownCents = null;
+let numRaf = 0;
+function bigHTML(cents) {
+  const { negative, int, dec } = splitAmount(cents);
+  return `${negative ? '<span class="neg">−</span>' : ""}<span>${int}</span><span class="dec">${dec}</span><span class="cur">€</span>`;
+}
+function setHeroAmount(target) {
+  const el = $("#hero-num");
+  cancelAnimationFrame(numRaf);
+  if (shownCents === null || prefersReducedMotion() || shownCents === target) { el.innerHTML = bigHTML(target); shownCents = target; return; }
+  const from = shownCents, t0 = performance.now();
+  const step = (t) => {
+    const k = Math.min(1, (t - t0) / 650), e = 1 - Math.pow(1 - k, 3);
+    el.innerHTML = bigHTML(Math.round(from + (target - from) * e));
+    if (k < 1) numRaf = requestAnimationFrame(step);
+  };
+  shownCents = target;
+  numRaf = requestAnimationFrame(step);
+}
+
+/* ---------- hero ---------- */
+let lastQuota = null;
+
+/** Quota di oggi con i dati attuali (usata anche dall'anteprima nel foglio di inserimento). */
+export function todayQuota(data = ctx.store.data, now = new Date()) {
+  return computeTodayQuota(computeFinancials(data, now), now);
+}
+
+function renderHero(q, now) {
+  const hero = $("#hero");
+  const prev = lastQuota;
+  lastQuota = q;
+  hero.dataset.s = q.status;
+  $("#hero-state").innerHTML = `${STATE_BADGES[q.status]}<span>${STATE_LABELS[q.status]}</span>`;
+  const over = q.remainingCents < 0;
+  $("#hero-eyebrow").textContent = over ? "Oltre la quota di oggi" : "Puoi spendere oggi";
+  setHeroAmount(q.remainingCents);
+  const tomorrow = q.tomorrowCents !== null ? ` · domani ~${formatValuta(q.tomorrowCents)}` : "";
+  $("#hero-sub").innerHTML = q.quotaCents === 0
+    ? `Il disponibile del ciclo è esaurito${q.spentTodayCents ? ` · spesi oggi ${formatValuta(q.spentTodayCents)}` : ""}`
+    : over ? `Oltre la quota di <b class="money">${formatValuta(q.quotaCents)}</b>${tomorrow}`
+    : `di <b class="money">${formatValuta(q.quotaCents)}</b> · già spesi oggi <span class="money">${formatValuta(q.spentTodayCents)}</span>`;
+
+  const r = clamp(q.ratio, 0, 1);
+  const fill = $("#hg-fill");
+  fill.style.setProperty("--v", r);
+  fill.classList.toggle("zero", r <= 0);
+  $("#hg-money-v").textContent = `${Math.round(r * 100)}%`;
+  const day = dayLeft(now);
+  $("#hg-day").style.setProperty("--v", day.fraction);
+  $("#hg-day-v").textContent = `${Math.round(day.fraction * 100)}%`;
+  const perHour = day.hoursLeft > 0 ? Math.max(0, q.remainingCents) / day.hoursLeft : 0;
+  $("#hg-verdict").innerHTML = q.quotaCents === 0 ? "Nessuna quota disponibile oggi: il ciclo è in deficit"
+    : over ? "Quota finita prima della fine della giornata"
+    : day.hoursLeft <= 0 ? "Giornata conclusa"
+    : `${r >= day.fraction ? "Ritmo tranquillo" : "Più veloce della giornata"} · circa <b class="money">${formatValuta(Math.round(perHour))}</b> l’ora fino a mezzanotte`;
+  $("#hero-live").textContent = `Puoi spendere oggi ${formatValuta(q.remainingCents)} su ${formatValuta(q.quotaCents)}. Stato: ${STATE_LABELS[q.status]}.`;
+  ctx.pool.set(r);
+
+  /* goccia che sale dalla barra quando la quota cambia */
+  if (prev && prev.remainingCents !== q.remainingCents && !prefersReducedMotion()) {
+    fill.classList.remove("slosh"); void fill.offsetWidth; fill.classList.add("slosh");
+    const tube = $("#hg-money");
+    const d = document.createElement("span");
+    d.className = "drip money";
+    const delta = q.remainingCents - prev.remainingCents;
+    d.textContent = `${delta > 0 ? "+" : ""}${formatValuta(delta)}`;
+    d.style.left = `${tube.offsetLeft + tube.offsetWidth * clamp(prev.ratio, 0.08, 0.92)}px`;
+    $("#hourglass").appendChild(d);
+    setTimeout(() => d.remove(), 1400);
+  }
+}
+
+/** Anteprima nella barra mentre si digita una spesa: il tratteggio è ciò che verrebbe consumato. */
+export function previewHero(next) {
+  const g = $("#hg-ghost");
+  if (!next || !lastQuota || lastQuota.quotaCents <= 0) { g.classList.remove("on"); return; }
+  const w0 = clamp(lastQuota.ratio, 0, 1), w1 = clamp(next.remainingCents / lastQuota.quotaCents, 0, 1);
+  g.style.setProperty("--g1", w1);
+  g.style.setProperty("--gw", Math.max(0, w0 - w1));
+  g.classList.toggle("on", w0 - w1 > 0);
+  g.classList.toggle("over", next.remainingCents < 0);
+}
+
+/** Onda sul mercurio dopo una registrazione. */
+export function rippleHero(cents) {
+  const q = lastQuota;
+  if (!q) return;
+  const r = $("#hg-money").getBoundingClientRect();
+  ctx.pool.ripple(r.left + 4 + (r.width - 8) * clamp(q.ratio, 0.05, 1), r.top + r.height / 2, 4 + 10 * Math.min(1, cents / Math.max(1, q.quotaCents)));
+}
+
+/* ---------- rendering ---------- */
+export function renderHome() {
+  const { store } = ctx;
+  const now = new Date();
+  const fin = computeFinancials(store.data, now);
+  const q = computeTodayQuota(fin, now);
+  renderHero(q, now);
+
+  drawBalance({ plot: $("#lc"), value: $("#lc-v"), sub: $("#lc-s") }, fin);
+
+  const ritmoEl = $("#val-ritmo-spesa");
+  const ahead = fin.differenzaRitmoCents >= 0;
+  ritmoEl.textContent = `${ahead ? "+" : "−"}${formatValuta(Math.abs(fin.differenzaRitmoCents))}`;
+  ritmoEl.className = `v money ${ahead ? "pos-txt" : "neg-txt"}`;
+  $("#val-ritmo-dettaglio").textContent = ahead ? "in anticipo" : "sopra il previsto";
+  const { projectedExpenses, projectedRemainder } = computeForecast(fin);
+  $("#forecast-end").textContent = formatValuta(projectedExpenses);
+  const rem = $("#forecast-remaining");
+  rem.textContent = formatValuta(projectedRemainder);
+  rem.className = `v money ${projectedRemainder < 0 ? "neg-txt" : ""}`;
+  $("#val-giorni-rimasti").textContent = `${fin.daysRemaining} ${fin.daysRemaining === 1 ? "giorno rimasto" : "giorni rimasti"}`;
+
+  $("#val-sum-entrate").textContent = formatValuta(fin.baseIncome + fin.extraIncomeCents);
+  $("#val-risparmi-accantonati").textContent = formatValuta(fin.risparmiCents);
+  renderSaved(fin);
+  const debt = $("#val-debito-precedente");
+  debt.textContent = fin.debitoCents > 0 ? `−${formatValuta(fin.debitoCents)}` : formatValuta(0);
+  debt.className = `money ${fin.debitoCents > 0 ? "neg-txt" : "muted"}`;
+  $("#val-sum-saving").textContent = formatValuta(fin.monthlySavingCents);
+  $("#row-sum-saving").classList.toggle("hidden", !fin.monthlySavingCents);
+  $("#val-sum-pac").textContent = formatValuta(fin.monthlyGoalsCents);
+  $("#val-sum-spendibile").textContent = formatValuta(fin.budgetVariabilePianificato);
+  $("#val-sum-fisse").textContent = formatValuta(fin.monthlyFixedCents);
+  $("#val-sum-variabili").textContent = formatValuta(fin.variableExpensesCents);
+
+  renderHelpHint();
+  renderBackupCard();
+
+  renderUpcoming(now);
+  renderCategories(fin);
+  renderRecentList(getRecentTransactions(store.data.transactions, 5));
+}
+
+/* ---------- risparmiato finora ---------- */
+function renderSaved(fin) {
+  const s = cumulativeSavings(ctx.store.data.cycleSnapshots, fin.cycle.startStr, fin.risparmiCents);
+  $("#saved-total").textContent = formatValuta(s.totalCents);
+  $("#saved-saving").textContent = formatValuta(s.savingCents);
+  $("#saved-surplus").textContent = formatValuta(s.surplusCents);
+  $("#saved-cycles").textContent = s.cycles ? `${s.cycles} ${s.cycles === 1 ? "ciclo chiuso" : "cicli chiusi"}` : "";
+  $("#saved-split").classList.toggle("hidden", !s.cycles);
+  $("#saved-empty").classList.toggle("hidden", s.cycles > 0);
+}
+
+/* ---------- addebiti automatici: oggi e domani ---------- */
+function renderUpcoming(now) {
+  const { data } = ctx.store;
+  const todayStr = toLocalDateString(now);
+  const today = data.transactions.filter((t) => isAutoPosted(t) && t.date === todayStr);
+  const tomorrow = upcomingDues(data, now, 1);
+  const card = $("#upcoming-card");
+  card.classList.toggle("hidden", !today.length && !tomorrow.length);
+  const cat = (id) => data.categories.find((c) => c.id === id) || { key: "varie" };
+  const row = (name, catId, amount, sub) => `<div class="item" style="--c:${catColor(cat(catId).key)}"><span class="ic">${ICONS[cat(catId).key] || ICONS.varie}</span><span class="item-meta"><span class="item-title">${escapeHtml(name)}</span><span class="item-sub">${sub}</span></span><span class="item-amt money">−${formatValuta(amount)}</span></div>`;
+  card.innerHTML = (tomorrow.length ? `<p class="eyebrow">Domani in automatico</p>${tomorrow.map(({ recurring: r }) => row(r.name, r.categoryId, r.amountCents, "spesa fissa · già accantonata")).join("")}` : "")
+    + (today.length ? `<p class="eyebrow">Registrate oggi in automatico</p>${today.map((t) => row(t.note, t.categoryId, t.amountCents, "non riduce la quota di oggi")).join("")}` : "");
+}
+
+/* ---------- categorie ---------- */
+export function renderCategories(fin) {
+  const { store, state } = ctx;
+  const section = $("#section-spese-categoria");
+  if (store.data.settings.quickMode) { section.classList.add("hidden"); return; }
+  section.classList.remove("hidden");
+  const { rows, totalCents: total } = categoryBreakdown(fin, store.data.categories);
+  const max = Math.max(1, ...rows.map((r) => r.cents));
+  $("#cat-total").textContent = total ? formatValuta(total) : "";
+  const stack = total
+    ? `<div class="cat-stack" aria-hidden="true">${rows.filter((r) => r.cents).map((r) => `<i style="--c:${catColor(r.category.key)};flex:${r.cents}"></i>`).join("")}</div>`
+    : `<p class="empty"><b>Nessuna spesa in questo ciclo</b>Le categorie si riempiono man mano che registri.</p>`;
+  const zeroCount = rows.filter((r) => !r.cents && !(r.category.limitCents > 0)).length;
+  const visible = state.showAllCats || !total ? rows : rows.filter((r) => r.cents || r.category.limitCents > 0);
+  const more = total && zeroCount
+    ? `<button type="button" class="cat-more" id="cat-more">${state.showAllCats ? "Mostra solo quelle con spese" : `Mostra tutte (${zeroCount} senza spese)`}</button>`
+    : "";
+  $("#rings-scroll-list").innerHTML = stack + visible.map(({ category: c, cents: v }) => {
+    const pct = total ? Math.round((v / total) * 100) : 0;
+    const lim = c.limitCents > 0 ? c.limitCents : null;
+    const st = lim ? limitStatus(v, lim) : null;
+    const width = lim ? Math.min(100, (v / lim) * 100) : (v / max) * 100;
+    const limLine = lim
+      ? `<div class="cat-sub money"><span>${st === "ok" ? `limite ${formatValuta(lim)}` : `<span class="lim" data-s="${st}">${STATE_ICONS[st]}${st === "over" ? `oltre il limite di ${formatValuta(v - lim)}` : `${Math.round((v / lim) * 100)}% del limite`}</span>`}</span><span>${v <= lim ? `restano ${formatValuta(lim - v)}` : `limite ${formatValuta(lim)}`}</span></div>`
+      : "";
+    const aria = lim ? `, ${Math.round((v / lim) * 100)}% del limite di ${formatValuta(lim)}` : "";
+    return `<div class="cat-row ${v ? "" : "is-zero"}" ${st ? `data-s="${st}"` : ""} role="button" tabindex="0" data-cat-filter="${escapeHtml(c.id)}" style="--c:${catColor(c.key)}" aria-label="${escapeHtml(c.nome)}: ${formatValuta(v)}${aria}, apri i movimenti">
+          <span class="ic">${ICONS[c.key] || ICONS.varie}</span>
+          <div class="cat-main">
+            <div class="cat-line"><span>${escapeHtml(c.nome)}</span>${v && !lim ? `<small>${pct}%</small>` : ""}<b class="money">${formatValuta(v)}</b></div>
+            <div class="bar"><i style="width:${width}%"></i></div>${limLine}
+          </div>
+        </div>`;
+  }).join("") + more;
+}
+
+/* ---------- ultimi movimenti ---------- */
+function renderRecentList(recentList) {
+  const container = $("#recent-transactions-list");
+  container.innerHTML = "";
+  const n = ctx.store.data.transactions.length;
+  $("#badge-totale-movimenti").textContent = `${n} ${n === 1 ? "totale" : "totali"}`;
+  $("#recent-empty-state").classList.toggle("hidden", recentList.length > 0);
+  recentList.forEach((tx) => container.appendChild(createTxElement(tx)));
+}
+
+export function initHome() {
+  const { state, actions } = ctx;
+  $("#rings-scroll-list").addEventListener("click", (e) => {
+    if (e.target.closest("#cat-more")) {
+      state.showAllCats = !state.showAllCats;
+      renderCategories(computeFinancials(ctx.store.data, new Date()));
+      return;
+    }
+    const row = e.target.closest("[data-cat-filter]");
+    if (!row) return;
+    $("#select-category-filter").value = row.dataset.catFilter;
+    state.monthOffset = 0;
+    actions.switchTab("movimenti");
+  });
+  /* la giornata scorre: aggiorno la clessidra ogni minuto mentre l'app è aperta */
+  setInterval(() => { if (!document.hidden && state.activeTab === "oggi") renderHero(todayQuota(), new Date()); }, 60000);
+  let w = window.innerWidth;
+  window.addEventListener("resize", () => { if (window.innerWidth !== w) { w = window.innerWidth; actions.renderAll(); } });
+}

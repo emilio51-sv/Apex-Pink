@@ -1,0 +1,74 @@
+/**
+ * Schema dei dati salvati sul dispositivo.
+ *
+ * APEX Rosa usa chiavi `rosa_pwa_*` e l'archivio IndexedDB `apex-rosa`, diversi da quelli di APEX:
+ * le due app stanno sullo stesso dominio (github.io) e così non condividono i dati. La versione
+ * dello schema è il campo `version` dentro il documento. Ogni modifica alla forma dei dati
+ * richiede di alzare SCHEMA_VERSION e aggiungere un passo in migrate.js.
+ *
+ * Versioni
+ *   1–2  chiavi `rosa_pwa_data_v1/v2`, stipendio in `settings.monthlySalaries`
+ *   3    accrediti in `settings.payrollPayments`, fotografie dei cicli chiusi in `cycleSnapshots`
+ *   4    importi interi garantiti, record non validi spostati in `quarantine` invece di essere persi
+ *   5    niente più accredito fittizio a zero creato al primo avvio
+ *   6    spese fisse automatiche: `autoPost`, `startDate`, `postedThrough`; movimenti con `recurringId`
+ *   7    `settings.lastSummarySeen`: inizio dell'ultimo ciclo di cui è stato mostrato il riepilogo
+ *   8    obiettivi di risparmio: `goals[].deadline` (data entro cui raggiungere `targetCents`)
+ *   9    limiti per categoria: `categories[].limitCents` (null = nessun limite)
+ *  10    promemoria serale: `settings.reminder` { enabled, hour, endpoint }
+ *  11    `settings.appBadge`: quota di oggi sul numerino dell'icona
+ *  12    risparmio mensile: `settings.monthlySavingCents`; `goals[].fromSaving` (quota presa dal risparmio)
+ *  13    `settings.pendingSaving` { cents, afterCycle }: nuovo risparmio che parte dal prossimo ciclo
+ *  14    `settings.backupReminder` { enabled, snoozeUntil }: promemoria settimanale del backup
+ */
+export const SCHEMA_VERSION = 14;
+export const STORAGE_KEY = "rosa_pwa_master_v3";
+export const LEGACY_KEYS = ["rosa_pwa_data_v2", "rosa_pwa_data_v1"];
+/** Copia grezza dei dati salvata una sola volta prima di ogni migrazione di versione. */
+export const PREMIGRATION_PREFIX = "rosa_pwa_premigration_v";
+
+export const FREQUENCIES = ["monthly", "quarterly", "annual"];
+export const THEMES = ["auto", "light", "dark"];
+export const TX_TYPES = ["expense", "income"];
+
+export const DEFAULT_CATEGORIES = [
+  { id: "carburante", nome: "Benzina", key: "carburante" },
+  { id: "auto", nome: "Auto", key: "auto" },
+  { id: "svago", nome: "Svago", key: "svago" },
+  { id: "shopping", nome: "Acquisti", key: "shopping" },
+  { id: "abbonamenti", nome: "Servizi", key: "abbonamenti" },
+  { id: "salute", nome: "Salute", key: "salute" },
+  { id: "lavoro", nome: "Lavoro", key: "lavoro" },
+  { id: "varie", nome: "Varie", key: "varie" }
+];
+
+export const DEFAULT_SETTINGS = {
+  salaryDay: 28, monthlyIncomeCents: 0, monthlySalaries: {}, lastBackupDate: null,
+  quickMode: false, profilePhoto: null, theme: "auto", maskAmounts: false, lastSummarySeen: null,
+  reminder: { enabled: false, hour: 21, endpoint: null }, appBadge: false, monthlySavingCents: 0, pendingSaving: null,
+  backupReminder: { enabled: true, snoozeUntil: null }
+};
+
+export const DEFAULT_RECURRING = [{ id: "rec_auto", name: "Rata Auto", amountCents: 25000, frequency: "monthly", day: 15, categoryId: "auto", active: true, autoPost: false, startDate: null, postedThrough: null }];
+export const DEFAULT_GOALS = [{ id: "goal_pac", name: "PAC ETF", targetCents: 1000000, currentCents: 200000, monthlyCents: 20000, deadline: null, fromSaving: false }];
+
+const clone = (v) => JSON.parse(JSON.stringify(v));
+
+/**
+ * Dati del primo avvio. Nessun accredito: finché l'utente non registra lo stipendio
+ * il ciclo è stimato sul giorno fisso `salaryDay`.
+ */
+export function createInitialData() {
+  const settings = clone(DEFAULT_SETTINGS);
+  settings.payrollPayments = [];
+  return {
+    version: SCHEMA_VERSION,
+    settings,
+    categories: clone(DEFAULT_CATEGORIES),
+    transactions: [],
+    recurring: clone(DEFAULT_RECURRING),
+    goals: clone(DEFAULT_GOALS),
+    cycleSnapshots: [],
+    quarantine: []
+  };
+}

@@ -1,0 +1,102 @@
+/*
+ * Service worker: l'app funziona offline servendo tutti i file da una cache versionata.
+ * CACHE e ASSETS si generano con `npm run sw` (scripts/build-sw.mjs): la versione è un'impronta
+ * del contenuto dei file, così ogni modifica scarica il nuovo insieme per intero e mai mescolato
+ * con quello precedente. Un test fallisce se questo file non è aggiornato.
+ */
+const CACHE = "apex-rosa-b518f1fad42f";
+const ASSETS = [
+  "./",
+  "./index.html",
+  "./manifest.json",
+  "./css/app.css",
+  "./js/app.js",
+  "./js/config.js",
+  "./js/core/backup.js",
+  "./js/core/budget.js",
+  "./js/core/closed.js",
+  "./js/core/csv.js",
+  "./js/core/cycle.js",
+  "./js/core/dates.js",
+  "./js/core/goals.js",
+  "./js/core/money.js",
+  "./js/core/recurring.js",
+  "./js/core/summary.js",
+  "./js/core/voice.js",
+  "./js/data/migrate.js",
+  "./js/data/persist.js",
+  "./js/data/schema.js",
+  "./js/data/store.js",
+  "./js/data/validate.js",
+  "./js/ui/backup.js",
+  "./js/ui/badge.js",
+  "./js/ui/charts.js",
+  "./js/ui/context.js",
+  "./js/ui/dom.js",
+  "./js/ui/fisse.js",
+  "./js/ui/forms.js",
+  "./js/ui/home.js",
+  "./js/ui/icons.js",
+  "./js/ui/items.js",
+  "./js/ui/limits.js",
+  "./js/ui/menu.js",
+  "./js/ui/movimenti.js",
+  "./js/ui/pool.js",
+  "./js/ui/reminder.js",
+  "./js/ui/sheets.js",
+  "./js/ui/summary.js",
+  "./js/ui/textsize.js",
+  "./js/ui/theme.js",
+  "./js/ui/toast.js",
+  "./js/ui/tour-steps.js",
+  "./js/ui/tour.js",
+  "./icons/apex-rosa.svg",
+  "./icons/apple-touch-icon.png",
+  "./icons/icon-192.png",
+  "./icons/icon-512.png"
+];
+
+self.addEventListener("install", (e) => {
+  /*
+   * Ogni file si scarica con ?v=<versione> e si salva all'indirizzo normale. Il parametro cambia
+   * la chiave della cache CDN di GitHub Pages (fino a 10 minuti): senza, subito dopo un rilascio
+   * poteva arrivare l'index.html nuovo con il CSS vecchio, salvati insieme nella stessa cache.
+   * Se un file non arriva, l'installazione fallisce e resta la versione precedente, intera.
+   */
+  e.waitUntil(caches.open(CACHE).then((c) => Promise.all(ASSETS.map(async (url) => {
+    const res = await fetch(url + (url.includes("?") ? "&" : "?") + "v=" + CACHE, { cache: "reload" });
+    if (!res.ok) throw new Error(`${url}: ${res.status}`);
+    await c.put(url, res);
+  }))));
+  self.skipWaiting();
+});
+
+self.addEventListener("activate", (e) => {
+  e.waitUntil(
+    caches.keys().then((keys) =>
+      /* solo le cache di APEX Rosa: sullo stesso dominio possono esserci quelle di altre app (APEX) */
+      Promise.all(keys.filter((k) => k.startsWith("apex-rosa-") && k !== CACHE).map((k) => caches.delete(k)))
+    )
+  );
+  self.clients.claim();
+});
+
+self.addEventListener("fetch", (e) => {
+  e.respondWith(caches.match(e.request).then((res) => res || fetch(e.request)));
+});
+
+/* ---------- promemoria serale (vedi worker/LEGGIMI.md) ---------- */
+self.addEventListener("push", (e) => {
+  e.waitUntil(self.registration.showNotification("APEX Rosa", {
+    body: "Hai registrato le spese di oggi? Bastano pochi secondi.",
+    tag: "promemoria-serale"
+  }));
+});
+
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) => {
+    const open = list.find((c) => "focus" in c);
+    return open ? open.focus() : self.clients.openWindow("./");
+  }));
+});

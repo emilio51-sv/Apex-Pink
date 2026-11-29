@@ -1,0 +1,14 @@
+{
+  "name": "finanze",
+  "private": true,
+  "type": "module",
+  "description": "L'app non ha dipendenze. I test di logica usano solo node:test; Playwright serve solo ai test end-to-end.",
+  "scripts": {
+    "test": "node --test \"tests/*.test.js\"",
+    "sw": "node scripts/build-sw.mjs",
+    "e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.63.0"
+  }
+}
